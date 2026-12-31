@@ -147,6 +147,13 @@ table.rep{border-collapse:collapse;font-size:13px;min-width:100%}
 .pin{letter-spacing:10px;text-align:center;font-size:24px;font-weight:700}
 .toast{position:fixed;left:50%;bottom:140px;transform:translateX(-50%);background:var(--navy);color:#fff;padding:10px 18px;border-radius:10px;font-size:14px;z-index:60;opacity:0;transition:opacity .25s;pointer-events:none}
 .toast.show{opacity:1}
+/* alarm */
+.late{border:2px solid var(--red);background:#FFF5F5}
+.late h3{color:var(--red)}
+.lrow{display:flex;gap:10px;align-items:center;padding:10px 0;border-top:1px solid #F6CFCF}
+.lrow .btn{min-height:40px;flex:none}
+.due{display:inline-block;font-size:12px;font-weight:700;color:var(--navy);margin-right:6px}
+.due.over{color:var(--red)}
 </style>
 </head>
 <body>
@@ -283,14 +290,100 @@ function checkAlerts(){
     try{ navigator.vibrate&&navigator.vibrate([150,80,150]); }catch(e){}
     if(notifOK()) try{ new Notification("নতুন টাস্ক — "+APP_NAME,{body:t.title+"\n"+by+" দিয়েছেন",tag:t.id}); }catch(e){}
   }
-  const n=list.length; document.title=(n?`(${n}) `:"")+APP_NAME;
+}
+/* =========================================================
+   ALARM: অফিস সময়ে (সকাল ১১টা – সন্ধ্যা ৭টা) দেরি হওয়া কাজের জন্য
+   প্রতি ৩০ মিনিটে শব্দ ও নোটিফিকেশন, টিক না দেওয়া পর্যন্ত।
+   সময় বদলাতে চাইলে শুধু নিচের লাইনগুলো বদলান (সব মিনিটে হিসাব)।
+   ========================================================= */
+const ALARM = {start:11*60, end:19*60, every:30, before:15, adminAfter:120, defaultDue:"17:00", from:"2027-01-01"};
+const toMin = hm => { const [h,m]=String(hm).split(":").map(Number); return h*60+(m||0); };
+const dueOf = t => t.due || ALARM.defaultDue;
+const nowMin = () => { const d=new Date(); return d.getHours()*60+d.getMinutes(); };
+const inOffice = () => { const n=nowMin(); return n>=ALARM.start && n<=ALARM.end && !offReason(today()); };
+function niceTime(hm){ const x=toMin(hm), h=Math.floor(x/60), m=x%60;
+  const p = h<12?"সকাল":h<15?"দুপুর":h<18?"বিকেল":h<20?"সন্ধ্যা":"রাত"; return p+" "+bn(h%12||12)+(m?":"+bn(pad(m)):"")+"টা"; }
+const niceLate = m => m<1 ? "এইমাত্র থেকে" : m<60 ? bn(m)+" মিনিট" : bn(Math.floor(m/60))+" ঘণ্টা"+(m%60?" "+bn(m%60)+" মিনিট":"");
+/* যেসব কাজের সময় পার হয়েছে কিন্তু টিক নেই */
+function lateList(filter){
+  const td=today(), n=nowMin(), out=[];
+  for(const t of Store.data.tasks){
+    if(!filter(t)) continue;
+    if(occurs(t,td) && !offReason(td) && td>=ALARM.from && !doneRec(t.id,td) && n>=toMin(dueOf(t))) out.push({t, ds:td, min:n-toMin(dueOf(t))});
+    else if(t.type==="once" && t.date<td && t.date>=ALARM.from && !doneRec(t.id,t.date)) out.push({t, ds:t.date, min:null}); // আগের দিনের একবারের কাজ
+  }
+  return out.sort((a,b)=>(b.min??1e9)-(a.min??1e9));
+}
+const myLate = () => { const m=me(); return m ? lateList(t=>t.assigneeId===m.id) : []; };
+const teamLate = () => { const m=me(); return m&&m.role==="admin" ? lateList(t=>t.assigneeId!==m.id).filter(x=>x.min===null||x.min>=ALARM.adminAfter) : []; };
+/* শব্দ: কোনো ফাইল লাগে না, ব্রাউজারেই তৈরি হয় */
+let AC=null;
+const soundOK = () => !!AC && AC.state==="running";
+function unlockSound(){ try{ AC = AC || new (window.AudioContext||window.webkitAudioContext)(); if(AC.state!=="running") AC.resume().catch(()=>{}); setTimeout(()=>{ if(soundOK()&&!$("#modal")&&S.tab==="today") render(); },700); }catch(e){} }
+addEventListener("pointerdown", ()=>{ if(!soundOK()) unlockSound(); }, true);
+addEventListener("keydown", ()=>{ if(!soundOK()) unlockSound(); }, true);
+function bellSound(soft){
+  if(!soundOK()) return false;
+  const seq = soft ? [[660,0],[880,.18]] : [0,.9,1.8].flatMap(o=>[[880,o],[1175,o+.18],[1568,o+.36]]);
+  for(const [f,at] of seq){ const o=AC.createOscillator(), g=AC.createGain(), t0=AC.currentTime+at;
+    o.type="triangle"; o.frequency.value=f; g.gain.setValueAtTime(.0001,t0); g.gain.exponentialRampToValueAtTime(soft?.25:.6,t0+.02); g.gain.exponentialRampToValueAtTime(.0001,t0+.42);
+    o.connect(g).connect(AC.destination); o.start(t0); o.stop(t0+.45); }
+  return true;
+}
+function pop(title, body, tag, stay){
+  try{ navigator.vibrate&&navigator.vibrate([250,120,250,120,250]); }catch(e){}
+  if(notifOK()) try{ const n=new Notification(title,{body,tag,renotify:true,requireInteraction:!!stay}); n.onclick=()=>{ window.focus(); S.date=today(); go("today"); n.close(); }; }catch(e){}
+}
+const alKey = () => "mtb_alarm_"+me().id;
+const alGet = () => { let a={}; try{ a=JSON.parse(localStorage.getItem(alKey())||"{}"); }catch(e){} return a.day===today() ? a : {day:today(), last:0, rung:[], warned:[], team:[]}; };
+const alSet = a => { try{ localStorage.setItem(alKey(), JSON.stringify(a)); }catch(e){} };
+let lateSig="";
+function alarmTick(){
+  const m=me(); if(!m||!Store.ready) return;
+  const mine=myLate(), team=teamLate(), k=x=>x.t.id+"_"+x.ds;
+  const sig=mine.map(k).join()+"|"+team.map(k).join()+(mine.length+team.length?"|"+Math.floor(nowMin()/5):"");
+  if(sig!==lateSig){ lateSig=sig; if(!$("#modal")&&S.tab==="today") render(); }
+  document.title=(mine.length?"⏰ "+bn(mine.length)+" দেরি · ":newTasks().length?`(${newTasks().length}) `:"")+APP_NAME;
+  if(!inOffice()) return;
+  const a=alGet(), now=Date.now(), fresh=mine.filter(x=>!a.rung.includes(k(x)));
+  if(mine.length && (fresh.length || now-a.last>=ALARM.every*60000-5000)){
+    a.last=now; a.rung=mine.map(k); alSet(a);
+    bellSound(); toast("⏰ দেরি হয়েছে: "+mine[0].t.title+(mine.length>1?` (আরও ${bn(mine.length-1)}টি)`:""));
+    pop(`⏰ ${bn(mine.length)}টি কাজের সময় পার`, mine.slice(0,4).map(x=>"• "+x.t.title+(x.min===null?" (আগের দিনের)":"")).join("\n")+"\nশেষ হলে টিক দিন।", "late", true);
+    return;
+  }
+  const lateTeam=team.filter(x=>!a.team.includes(k(x)));
+  if(lateTeam.length){
+    a.team.push(...lateTeam.map(k)); alSet(a); bellSound(true);
+    pop("টিমের কাজ দেরি হচ্ছে", lateTeam.slice(0,4).map(x=>"• "+(person(x.t.assigneeId)?.name||"")+": "+x.t.title).join("\n"), "team");
+    return;
+  }
+  const n=nowMin(), soon=Store.data.tasks.filter(t=>t.assigneeId===m.id&&today()>=ALARM.from&&occurs(t,today())&&!doneRec(t.id,today())&&!a.warned.includes(t.id)&&toMin(dueOf(t))>n&&toMin(dueOf(t))-n<=ALARM.before);
+  if(soon.length){
+    a.warned.push(...soon.map(t=>t.id)); alSet(a); bellSound(true);
+    toast("🔔 একটু পরে সময় শেষ: "+soon[0].title);
+    pop("🔔 "+bn(ALARM.before)+" মিনিটের মধ্যে শেষ করতে হবে", soon.slice(0,4).map(t=>"• "+t.title+" ("+niceTime(dueOf(t))+")").join("\n"), "soon");
+  }
+}
+function testAlarm(){ unlockSound(); setTimeout(()=>{ const ok=bellSound(); pop("⏰ Alarm পরীক্ষা","এভাবেই দেরি হওয়া কাজের খবর আসবে।","test"); toast(ok?"শব্দ শুনতে পেলে alarm ঠিক আছে":"শব্দ চালু হয়নি, আরেকবার চাপুন"); if(!$("#modal")) render(); },250); }
+async function setupAlarm(){ unlockSound(); if("Notification" in window && Notification.permission==="default") await askNotif(); testAlarm(); }
+function alarmCards(){
+  const mine=myLate(), team=teamLate();
+  const row=(x,who)=>`<div class="lrow"><div class="grow"><b>${esc(x.t.title)}</b><div class="muted">${who?esc(person(x.t.assigneeId)?.name||"")+" · ":""}${x.min===null?nice(x.ds)+"-এর কাজ":niceTime(dueOf(x.t))+" · "+niceLate(x.min)+" দেরি"}</div></div><button class="btn ${who?"g":"o"} sm" onclick="toggle('${x.t.id}','${x.ds}')">শেষ ✓</button></div>`;
+  const rows=(l,who)=>l.slice(0,5).map(x=>row(x,who)).join("")+(l.length>5?`<details ${S.lateOpen?"open":""} ontoggle="S.lateOpen=this.open"><summary style="padding:10px 0;font-weight:600;color:var(--blue);cursor:pointer">আরও ${bn(l.length-5)}টি দেখুন</summary>${l.slice(5).map(x=>row(x,who)).join("")}</details>`:"");
+  const np = "Notification" in window ? Notification.permission : "none";
+  const need = !soundOK() || np==="default";
+  return `${need?`<div class="bell">⏰<div class="grow">Alarm চালু করুন। অফিস সময়ে (${niceTime("11:00")}–${niceTime("19:00")}) কাজ দেরি হলে প্রতি ${bn(ALARM.every)} মিনিটে শব্দ হবে।</div><button class="btn o sm" onclick="setupAlarm()">চালু করুন</button></div>`:""}
+    ${np==="denied"?`<div class="bell">🔕<div class="grow">এই ব্রাউজারে নোটিফিকেশন বন্ধ করা আছে। ঠিকানার বাঁ পাশের আইকনে চেপে Notifications → Allow করুন। শব্দ তবু বাজবে।</div></div>`:""}
+    ${mine.length?`<div class="card late"><h3>⏰ আপনার ${bn(mine.length)}টি কাজের সময় পার হয়েছে</h3><div style="margin-top:8px">${rows(mine)}</div></div>`:""}
+    ${team.length?`<div class="card"><h3>টিমের দেরি হওয়া কাজ</h3><div style="margin-top:8px">${rows(team,true)}</div></div>`:""}`;
 }
 function waLink(p, t){
   let ph=String(p?.phone||"").replace(/\D/g,""); if(!ph) return null;
   if(ph.startsWith("0")) ph="88"+ph; else if(ph.length===10&&ph.startsWith("1")) ph="880"+ph;
   const sched = t.type==="weekly"?"প্রতি "+(t.wd||[]).map(i=>WDF[i]).join(", "):t.type==="monthly"?"প্রতি মাসের "+bn(t.md)+" তারিখ":t.type==="once"?nice(t.date):"প্রতিদিন";
   const url = /^https?:/.test(location.href)&&!location.href.includes("claude.ai")?"\nঅ্যাপে দেখুন: "+location.href.split("#")[0]:"";
-  const msg = `🔔 আপনাকে নতুন টাস্ক দেওয়া হয়েছে\n\n📌 ${t.title}\n🗓 ${t.type==="daily"?"প্রতিদিন":TYPE[t.type]+" — "+sched}${t.note?"\n📝 "+t.note:""}${url}`;
+  const msg = `🔔 আপনাকে নতুন টাস্ক দেওয়া হয়েছে\n\n📌 ${t.title}\n🗓 ${t.type==="daily"?"প্রতিদিন":TYPE[t.type]+" — "+sched}\n⏰ ${niceTime(dueOf(t))}র মধ্যে${t.note?"\n📝 "+t.note:""}${url}`;
   return "https://wa.me/"+ph+"?text="+encodeURIComponent(msg);
 }
 const sortedPeople = () => [...Store.data.people].sort((a,b)=> (a.role==="admin"?0:1)-(b.role==="admin"?0:1) || a.name.localeCompare(b.name));
@@ -370,6 +463,7 @@ function canTick(t){ const m=me(); return m && (m.role==="admin" || t.assigneeId
 function viewToday(){
   const a=isAdmin(), m=me(), ds=S.date;
   let list = Store.data.tasks.filter(t=>occurs(t,ds));
+  list.sort((x,y)=>dueOf(x).localeCompare(dueOf(y))||(x.postAt||"").localeCompare(y.postAt||"")||x.id.localeCompare(y.id));
   if(!a) list = list.filter(t=>t.assigneeId===m.id);
   else if(S.filter!=="all") list = list.filter(t=>t.assigneeId===S.filter);
   const doneN = list.filter(t=>doneRec(t.id,ds)).length;
@@ -378,9 +472,8 @@ function viewToday(){
   const orphan = list.filter(t=>!person(t.assigneeId));
   if(orphan.length) groups.push({p:{name:"(মুছে ফেলা মেম্বার)"}, items:orphan});
   const nt = newTasks();
-  const bell = ("Notification" in window) && Notification.permission==="default" && !a;
   $("#view").innerHTML = `
-    ${bell?`<div class="bell">🔔<div class="grow">নতুন টাস্ক পেলে নোটিফিকেশন পেতে চালু করুন</div><button class="btn sm" onclick="askNotif()">চালু করুন</button></div>`:""}
+    ${alarmCards()}
     ${nt.length?`<div class="card notice"><div class="row"><h3 class="grow">🔔 আপনাকে নতুন ${bn(nt.length)}টি টাস্ক দেওয়া হয়েছে</h3><button class="btn o sm" onclick="markSeen()">দেখেছি ✓</button></div>
       ${nt.map(t=>`<div style="margin-top:8px"><b>${esc(t.title)}</b> <span class="badge b-${t.type}">${TYPE[t.type]}</span><div class="muted">${esc(person(t.assignerId)?.name||"")} দিয়েছেন · ${new Date(t.created).toLocaleString("bn-BD",{day:"numeric",month:"short",hour:"numeric",minute:"2-digit"})}</div></div>`).join("")}</div>`:""}
     <div class="card">
@@ -394,7 +487,8 @@ function viewToday(){
       <div class="progress"><i style="width:${pct}%"></i></div>
       ${offReason(ds)?`<div class="muted" style="margin-top:8px;color:var(--orange);font-weight:600">🌙 ${offReason(ds)} — এই দিনে নিয়মিত টাস্ক থাকে না</div>`:""}
       ${ds!==today()?`<button class="btn g sm" style="margin-top:10px" onclick="S.date=today();render()">আজকে ফিরে যান</button>`:""}
-      ${a?`<label>কার টাস্ক দেখবেন</label><select onchange="S.filter=this.value;render()"><option value="all">সবাই</option>${sortedPeople().map(p=>`<option value="${p.id}" ${S.filter===p.id?"selected":""}>${esc(p.name)}</option>`).join("")}</select>`:""}
+      ${a?`<label>কার টাস্ক দেখবেন</label><select onchange="S.filter=this.value;render()"><option value="all">সবাই</option>${sortedPeople().map(p=>`<option value="${p.id}" ${S.filter===p.id?"selected":""}>${esc(p.name)}</option>`).join("")}</select>
+      <button class="btn g" style="width:100%;margin-top:10px" onclick="openBulk()">👥 একসাথে অনেক টাস্ক ভাগ করে দিন</button>`:""}
     </div>
     ${!list.length?`<div class="card empty">${a?"এই দিনে কোনো টাস্ক নেই। নিচের <b>+ টাস্ক দিন</b> চেপে টাস্ক যোগ করুন।":"এই দিনে আপনার কোনো টাস্ক নেই 🎉"}</div>`:""}
     ${groups.map(g=>`<div class="card group" style="margin-top:0">
@@ -411,7 +505,7 @@ function taskRow(t, ds){
     <button class="chk" ${can?"":"disabled"} title="${ds>today()?"আগামী দিনের টাস্ক এখন টিক দেওয়া যাবে না":""}" onclick="toggle('${t.id}','${ds}')">${d?"✓":""}</button>
     <div class="grow">
       <div class="tt">${esc(t.title)}${t.assigneeId===me().id&&newTasks().some(x=>x.id===t.id)?`<span class="newtag">নতুন</span>`:""}</div>
-      <div style="margin-top:3px"><span class="badge b-${t.type}">${TYPE[t.type]}</span><span class="muted">${esc(sched)}</span></div>
+      <div style="margin-top:3px"><span class="due ${!d&&ds>=ALARM.from&&(ds<today()||ds===today()&&nowMin()>=toMin(dueOf(t)))?"over":""}">⏰ ${niceTime(dueOf(t))}</span><span class="badge b-${t.type}">${TYPE[t.type]}</span><span class="muted">${esc(sched)}</span></div>
       ${t.note?`<div class="muted" style="margin-top:4px;white-space:pre-wrap">${esc(t.note)}</div>`:""}
       ${d?`<div class="muted" style="margin-top:4px;color:var(--green)">✓ ${esc(by?.name||"")} — ${when}</div>`:""}
     </div>
@@ -438,7 +532,7 @@ function openTask(id, opts={}){
   const members = sortedPeople();
   const defWho = opts.who || (S.filter!=="all"?S.filter:(members.find(p=>p.role!=="admin")||members[0]).id);
   F = src ? JSON.parse(JSON.stringify(src)) : {title:"", note:"", assigneeId:defWho, type:"daily", wd:[parse(S.date).getDay()], md:parse(S.date).getDate(), date:S.date, start:today()};
-  if(from) Object.assign(F, {title:from.title, note:from.note||"", type:from.type, wd:[...(from.wd||[])], md:from.md, templateId:from.id});
+  if(from) Object.assign(F, {title:from.title, note:from.note||"", type:from.type, wd:[...(from.wd||[])], md:from.md, due:from.due||"", templateId:from.id});
   if(!F.wd||!F.wd.length&&F.type!=="weekly") F.wd=[parse(S.date).getDay()]; if(!F.md) F.md=parse(S.date).getDate(); if(!F.date) F.date=S.date; if(!F.start) F.start=today();
   const tpls = [...Store.data.templates].sort((a,b)=>Object.keys(TYPE).indexOf(a.type)-Object.keys(TYPE).indexOf(b.type)||a.title.localeCompare(b.title));
   const head = isT ? (src?"লাইব্রেরির টাস্ক এডিট":"লাইব্রেরিতে টাস্ক যোগ") : (src?"টাস্ক এডিট":from?"লাইব্রেরি থেকে টাস্ক দিন":"নতুন টাস্ক দিন");
@@ -453,6 +547,8 @@ function openTask(id, opts={}){
     <label>কত দিন পর পর</label>
     <div class="seg" id="fType">${Object.keys(TYPE).map(k=>`<button type="button" data-k="${k}" class="${F.type===k?"on":""}">${TYPE[k]}</button>`).join("")}</div>
     <div id="fSched"></div>
+    <label>কয়টার মধ্যে শেষ করতে হবে</label><input type="time" id="fDue" min="11:00" max="19:00" value="${F.due||ALARM.defaultDue}">
+    <div class="muted" style="margin-top:4px">সকাল ১১টা থেকে সন্ধ্যা ৭টার মধ্যে দিন। সময় পার হলে alarm বাজবে।</div>
     ${!isT&&!src&&!from?`<label class="chkline"><input type="checkbox" id="fLib"> লাইব্রেরিতেও সেভ করে রাখুন (পরে আবার দেওয়া যাবে)</label>`:""}
     <div class="err" id="fErr"></div>
     <div class="row" style="margin-top:6px">
@@ -485,10 +581,12 @@ async function saveTask(){
   if($("#fStart")) F.start=$("#fStart").value||today();
   if($("#fMd")) F.md=+$("#fMd").value;
   if($("#fDate")) F.date=$("#fDate").value;
+  F.due=$("#fDue").value||ALARM.defaultDue;
+  if(toMin(F.due)<ALARM.start||toMin(F.due)>ALARM.end) return $("#fErr").textContent="সময়টা সকাল ১১টা থেকে সন্ধ্যা ৭টার মধ্যে দিন";
   if(!F.title) return $("#fErr").textContent="টাস্কের নাম লিখুন";
   if(F.type==="weekly"&&!F.wd.length) return $("#fErr").textContent="অন্তত একটা দিন বাছাই করুন";
   if(!isT&&F.type==="once"&&!F.date) return $("#fErr").textContent="তারিখ বাছাই করুন";
-  const tplObj = () => ({title:F.title, note:F.note, type:F.type, wd:F.type==="weekly"?F.wd:[], md:F.type==="monthly"?F.md:null, created:F.created||Date.now()});
+  const tplObj = () => ({title:F.title, note:F.note, type:F.type, wd:F.type==="weekly"?F.wd:[], md:F.type==="monthly"?F.md:null, due:F.due, created:F.created||Date.now()});
   if(isT){
     const was=!!F.id; await Store.set("templates", F.id||uid(), tplObj());
     closeModal(); toast(was?"সেভ হয়েছে":"লাইব্রেরিতে যোগ হয়েছে ✓"); return;
@@ -498,7 +596,7 @@ async function saveTask(){
   if($("#fLib")?.checked){ templateId = uid(); await Store.set("templates", templateId, {...tplObj(), created:Date.now()}); }
   const obj = {title:F.title, note:F.note, assigneeId:F.assigneeId, assignerId:F.assignerId||me().id, type:F.type,
     wd:F.type==="weekly"?F.wd:[], md:F.type==="monthly"?F.md:null, date:F.type==="once"?F.date:null,
-    start:F.type==="once"?F.date:F.start, created:F.created||Date.now(), templateId};
+    start:F.type==="once"?F.date:F.start, end:F.type==="once"?null:(F.end||null), due:F.due, plat:F.plat||null, postAt:F.postAt||null, created:F.created||Date.now(), templateId};
   await Store.set("tasks", id, obj);
   const wasEdit=!!F.id; closeModal(); toast(wasEdit?"সেভ হয়েছে":"টাস্ক দেওয়া হয়েছে ✓");
   if(!wasEdit && obj.assigneeId!==me().id) showSent({id,...obj});
@@ -537,6 +635,32 @@ function showSent(t){
       :`<p class="muted" style="margin-top:10px">WhatsApp-এ জানাতে টিম ট্যাবে ${esc(p?.name||"মেম্বার")}-এর ফোন নম্বর যোগ করুন।</p>`}
     <button class="btn g" style="width:100%;margin-top:8px" onclick="closeModal()">ঠিক আছে</button></div>`;
   document.body.appendChild(m);
+}
+/* ---- একসাথে ভাগ করা (admin) ---- */
+function bulkList(){
+  const f=$("#bFrom").value, t=$("#bTo").value, pl=$("#bPlat").value, w=$("#bWas").value;
+  return Store.data.tasks.filter(x=>x.type==="once"&&x.date>=f&&x.date<=t&&(pl==="all"||x.plat===pl)&&(w==="all"||x.assigneeId===w)&&!doneRec(x.id,x.date)&&x.assigneeId!==$("#bWho").value);
+}
+function bulkCount(){ const n=bulkList().length; $("#bN").textContent=n?bn(n)+"টি টাস্ক বদলাবে":"এই বাছাইয়ে বদলানোর মতো টাস্ক নেই"; $("#bGo").disabled=!n; }
+function openBulk(){
+  if(!isAdmin()) return;
+  const ps=sortedPeople(), plats=[...new Set(Store.data.tasks.map(t=>t.plat).filter(Boolean))];
+  const d=S.date, last=ymd(new Date(parse(d).getFullYear(),parse(d).getMonth()+1,0)), o=(l,v)=>l.map(p=>`<option value="${p.id}" ${p.id===v?"selected":""}>${esc(p.name)}</option>`).join("");
+  const m=document.createElement("div"); m.className="modal"; m.id="modal"; m.onclick=e=>{if(e.target===m) closeModal();};
+  m.innerHTML=`<div class="sheet"><div class="row"><h2 class="grow" style="margin:0">একসাথে ভাগ করে দিন</h2><button class="icon" onclick="closeModal()">✕</button></div>
+    <div class="row" style="flex-wrap:nowrap"><div class="grow"><label>কবে থেকে</label><input type="date" id="bFrom" value="${d}"></div><div class="grow"><label>কবে পর্যন্ত</label><input type="date" id="bTo" value="${last}"></div></div>
+    <label>কোন কাজ</label><select id="bPlat"><option value="all">সব</option>${plats.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join("")}</select>
+    <label>এখন কার নামে আছে</label><select id="bWas"><option value="all">যে কারও</option>${o(ps,me().id)}</select>
+    <label>কাকে দেবেন</label><select id="bWho">${o(ps,(ps.find(p=>p.id!==me().id)||ps[0]).id)}</select>
+    <p id="bN" style="margin-top:14px;font-weight:600;color:var(--navy)"></p>
+    <div class="muted">টিক দেওয়া কাজ বদলাবে না।</div>
+    <div class="row" style="margin-top:12px"><div class="grow"></div><button class="btn g" onclick="closeModal()">বাতিল</button><button class="btn o" id="bGo" onclick="doBulk()">ভাগ করে দিন</button></div></div>`;
+  document.body.appendChild(m); m.querySelectorAll("input,select").forEach(x=>x.onchange=bulkCount); bulkCount();
+}
+async function doBulk(){
+  const l=bulkList(), who=$("#bWho").value; $("#bGo").disabled=true; $("#bN").textContent="সেভ হচ্ছে…";
+  await Promise.all(l.map(t=>Store.update("tasks",t.id,{assigneeId:who})));
+  closeModal(); toast(bn(l.length)+"টি টাস্ক "+(person(who)?.name||"")+"-কে দেওয়া হয়েছে ✓");
 }
 let delArm=null;
 async function delTask(id){
@@ -647,7 +771,9 @@ async function delPerson(id){
 let lastDay=today();
 setInterval(()=>{ if(today()!==lastDay){ if(S.date===lastDay) S.date=today(); lastDay=today(); if(!$("#modal")) render(); } }, 60000);
 
-Store.init(()=>{ checkAlerts(); if(!$("#modal")) render(); });
+setInterval(alarmTick, 20000);
+document.addEventListener("visibilitychange", ()=>{ if(!document.hidden) alarmTick(); });
+Store.init(()=>{ checkAlerts(); alarmTick(); if(!$("#modal")) render(); });
 </script>
 </body>
 </html>
